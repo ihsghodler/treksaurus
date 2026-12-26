@@ -223,3 +223,76 @@ export const csv = (rows) => rows.map((r) => r.map((c) => {
   if (typeof c === 'string' && /^[=+\-@\t]/.test(s)) s = "'" + s; // cegah rumus liar di Sheets/Excel
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }).join(',')).join('\n');
+
+/* ---------- Google Sheets: bentuk baris dan penggabungan ---------- */
+
+const DAY0 = Date.UTC(1899, 11, 30);
+export const toSerial = (iso) => (iso ? Math.round((Date.parse(iso + 'T00:00:00Z') - DAY0) / 864e5) : '');
+export function fromSerial(v) {
+  if (typeof v === 'number' && v > 0 && v < 2958466) return new Date(DAY0 + Math.floor(v) * 864e5).toISOString().slice(0, 10);
+  const s = String(v ?? '').trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) { m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})$/); if (m) m = [0, m[3], m[2].padStart(2, '0'), m[1].padStart(2, '0')]; }
+  if (!m) return '';
+  const iso = `${m[1]}-${m[2]}-${m[3]}`, t = Date.parse(iso + 'T00:00:00Z');
+  return Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== iso ? '' : iso;
+}
+
+export const SPEND_HEAD = ['ID', 'Tanggal', 'Nama', 'Kategori', 'Jumlah', 'ID patungan', 'Diubah'];
+export const BILL_HEAD = ['ID', 'Tanggal', 'Tempat', 'Total', 'Belum dibayar', 'Data (jangan diubah)', 'Diubah'];
+
+// key = isi yang dibandingkan antarperangkat (tanpa waktu ubah).
+export const spendKey = (s) => JSON.stringify([s.date, s.name, s.cat, s.amount, s.bill || '']);
+export const spendRow = (s) => [s.id, toSerial(s.date), s.name, s.cat, s.amount, s.bill || '', s.m || 0];
+export function spendFromRow(r, newId, today) {
+  const amount = typeof r[4] === 'number' ? Math.round(r[4]) : parseMoney(r[4]);
+  const name = str(r[2], 80).trim();
+  if (!name || !(amount > 0)) return null;
+  // Baris yang diketik langsung di Sheets belum punya ID; tanggal kosong dianggap hari ini.
+  const date = r[1] === '' || r[1] == null ? today : fromSerial(r[1]);
+  if (!date) return null;
+  const s = { id: str(r[0], 20) || newId(), date, name, cat: str(r[3], 30) || 'Lainnya', amount, m: Number(r[6]) || 0 };
+  if (r[5]) s.bill = str(r[5], 20);
+  return s;
+}
+
+export const billKey = (b) => JSON.stringify([1, b.id, b.v, b.title, b.date, b.host, b.wa, b.pay,
+  b.items.map((i) => [i.n, i.q, i.p]), b.extras.map((e) => [e.n, e.a]), b.claims.map((p) => [p.u, p.name, p.c, p.paid ? 1 : 0])]);
+export function billRow(b, me) {
+  const open = b.claims.filter((p) => p.u !== me && !p.paid).reduce((a, p) => a + personShare(b, p.c).total, 0);
+  return [b.id, toSerial(b.date), b.title, billTotal(b), open, billKey(b), b.m || 0];
+}
+export function billFromRow(r) {
+  try {
+    const a = JSON.parse(r[5]);
+    const b = decodeBill(pack(a));
+    if (!b.id || b.id !== String(r[0]) || !b.items.length) return null;
+    b.claims = a[10].map((p) => {
+      const c = p[2].map((x) => [int(x[0], 0, b.items.length - 1), int(x[1], 1, 999), int(x[2], 1, 50)]);
+      return { u: str(p[0], 20), name: str(p[1], 40), c, paid: !!p[3] };
+    });
+    b.m = Number(r[6]) || 0;
+    return b;
+  } catch { return null; }
+}
+
+/* Gabungan tiga arah. base = {id: key} pada sinkronisasi terakhir.
+   Hilang di satu sisi padahal ada di base berarti dihapus di sisi itu. */
+export function merge3(local, remote, base, keyOf) {
+  const L_ = new Map(local.map((x) => [x.id, x])), R_ = new Map(remote.map((x) => [x.id, x]));
+  // Sheet yang mendadak kosong lebih mungkin salah hapus: pulihkan, jangan ikut menghapus data di HP.
+  if (!remote.length && Object.keys(base).length > 3) base = {};
+  const out = [];
+  let pulled = false, push = false;
+  for (const id of new Set([...R_.keys(), ...L_.keys()])) {
+    const l = L_.get(id), r = R_.get(id), b = base[id], lk = l && keyOf(l), rk = r && keyOf(r);
+    if (l && r) {
+      if (lk === rk) out.push(l);
+      else if (rk === b || (lk !== b && (l.m || 0) > (r.m || 0))) { out.push(l); push = true; }
+      else { out.push(r); pulled = true; }
+    } else if (l) {
+      if (b === undefined || lk !== b) { out.push(l); push = true; } else pulled = true;
+    } else if (b === undefined) { out.push(r); pulled = true; } else push = true;
+  }
+  return { out, pulled, push };
+}

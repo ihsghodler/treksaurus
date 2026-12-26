@@ -1,4 +1,5 @@
 import * as L from './logic.js';
+import * as G from './sheets.js';
 const { rp } = L;
 
 /* ---------- Penyimpanan: semuanya di perangkat ini ---------- */
@@ -7,8 +8,14 @@ const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (x) => x
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
 const db = Object.assign({ me: { u: uid(), name: '', wa: '', pay: '' }, ai: { key: '', model: 'gemini-3.5-flash-lite' }, bills: [], spend: [] },
   JSON.parse(localStorage.getItem(KEY) || '{}'));
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { toast('Penyimpanan penuh, perubahan tidak tersimpan'); } };
-save();
+db.sync ||= null;
+// Waktu ubah dicatat di satu tempat ini saja, supaya tidak ada perubahan yang terlewat.
+const seen = new Map();
+const stamp = (touch) => { for (const [list, key] of [[db.spend, L.spendKey], [db.bills, L.billKey]]) for (const x of list) { const k = key(x); if (seen.get(x.id) !== k) { if (touch) x.m = Date.now(); seen.set(x.id, k); } } };
+stamp(false);
+const save = () => { stamp(true); store(); syncSoon(); };
+const store = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { toast('Penyimpanan penuh, perubahan tidak tersimpan'); } };
+store();
 
 const CATS = ['Makan', 'Belanja', 'Transport', 'Tagihan', 'Hiburan', 'Kesehatan', 'Lainnya'];
 const PROMPT = `Baca struk ini. Balas HANYA JSON, tanpa penjelasan, dengan bentuk:
@@ -24,11 +31,58 @@ let tt;
 function toast(m) { const t = document.getElementById('toast'); t.textContent = m; t.className = 'on'; clearTimeout(tt); tt = setTimeout(() => (t.className = ''), 3800); }
 const tgl = (d) => (d ? new Date(d + 'T00:00').toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
 const top = (title, back = true) => `<div class="top">${back ? '<button class="link" data-back>← Kembali</button>' : `<strong>${title}</strong>`}</div>${back ? `<h1>${title}</h1>` : ''}`;
-function show(html) { app.innerHTML = html; on('[data-back]', home); window.scrollTo(0, 0); }
+let redraw = null; // layar yang boleh digambar ulang setelah data masuk dari Sheets
+function show(html) { redraw = null; app.innerHTML = html; on('[data-back]', home); window.scrollTo(0, 0); }
 
 const base = location.origin + location.pathname.replace(/index\.html$/, '');
 const wa = (text, phone = '') => window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
 const splitLabel = (it, [, u, n]) => [it.q > 1 ? `${u} porsi` : '', n > 1 ? `dibagi ${n}` : ''].filter(Boolean).join(', ');
+
+/* ---------- Google Sheets ---------- */
+let syncing = false, again = false, timer, syncErr = '';
+const syncSoon = () => { if (!db.sync || !G.hasToken()) return; clearTimeout(timer); timer = setTimeout(syncNow, 2000); };
+async function syncNow() {
+  if (syncing) { again = true; return; }
+  const mine = db.sync; syncing = true; syncErr = ''; paintSync();
+  try {
+    await G.sync(db, { newId: uid, today, apply({ spend, bills, pulled }) {
+      if (db.sync !== mine) throw new Error('Sinkronisasi dibatalkan');
+      // Objek lama diperbarui di tempat: layar yang sedang terbuka masih memegangnya.
+      const into = (list, now) => now.map((x) => { const o = list.find((y) => y.id === x.id); return o ? Object.assign(o, x) : x; });
+      db.spend = into(db.spend, spend).sort((a, b) => a.date.localeCompare(b.date)); db.bills = into(db.bills, bills).sort((a, b) => b.date.localeCompare(a.date));
+      if (!db.me.name && db.bills[0]) { const { host, wa, pay } = db.bills[0]; Object.assign(db.me, { name: host, wa, pay }); }
+      stamp(false); store(); if (pulled) redraw?.();
+    } });
+    store();
+  } catch (e) { console.error(e); syncErr = e.message === 'Failed to fetch' || e.message === 'Load failed' ? 'Tidak ada koneksi. Data aman di HP ini.' : e.message; }
+  syncing = false; paintSync();
+  if (again) { again = false; syncSoon(); }
+}
+const syncText = () => (syncing ? 'Menyinkronkan…' : syncErr || (!G.hasToken() ? 'Perlu disambungkan lagi untuk menyimpan ke Sheets' : db.sync.at ? `Tersimpan ke Sheets pukul ${new Date(db.sync.at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}` : 'Belum tersimpan'));
+function paintSync() { const t = $('#sync-text'); if (t) { t.textContent = syncText(); const b = $('#sync-go'); b.disabled = syncing; b.textContent = G.hasToken() ? 'Sinkronkan' : 'Sambungkan'; } }
+const syncBar = () => (!G.enabled ? '' : db.sync ? `<div class="row" style="border:0;padding:0"><button class="link" id="gs" style="padding-left:0;text-align:left;font-weight:500"><span id="sync-text">${esc(syncText())}</span></button><button id="sync-go">Sinkronkan</button></div>`
+  : '<button class="wide" id="gs">Simpan ke Google Sheets saya</button>');
+function bindSync() { on('#gs', sheetsView); on('#sync-go', () => connect(false)); if (db.sync) { G.prepare().catch(() => {}); paintSync(); } }
+async function connect(first) {
+  try {
+    if (!G.hasToken()) await G.login(db.sync?.email);
+    const email = await G.account();
+    if (db.sync && db.sync.email !== email) { if (!confirm(`Anda masuk sebagai ${email}, bukan ${db.sync.email}. Salin data di HP ini ke akun ${email}?`)) return G.logout(); db.sync = null; }
+    db.sync ||= { email, id: '', base: {}, at: 0 }; store();
+    if (first) sheetsView();
+    await syncNow(); if (first && !syncErr) sheetsView();
+  } catch (e) { toast(e.message); paintSync(); }
+}
+function sheetsView() {
+  const s = db.sync; if (!s) G.prepare().catch((e) => toast(e.message));
+  show(`${top('Google Sheets')}${s ? `<section class="card"><p>Tersambung ke <b>${esc(s.email)}</b></p>${syncBar()}${s.id ? `<a class="btn wide" target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/${encodeURIComponent(s.id)}/edit">Buka Sheet saya</a>` : ''}</section>
+  <section class="card"><h2>Mengubah langsung di Sheets</h2><p>Di tab Pengeluaran Anda boleh mengubah, menghapus, atau menambah baris. Untuk baris baru, kosongkan kolom ID. Perubahan masuk ke aplikasi saat sinkron.</p><p class="soft">Jangan mengubah judul kolom dan tab Patungan.</p></section>
+  <button class="link bad wide" id="out">Putuskan dari Google</button>`
+  : `<section class="card"><p>Catatan Anda disimpan di Google Sheet milik Anda sendiri, jadi aman saat ganti HP dan bisa dibuka di laptop.</p><ul style="padding-left:20px"><li>Aplikasi membuat satu Sheet bernama Treksaurus di Drive Anda.</li><li>Aplikasi hanya bisa membuka Sheet itu, bukan file Anda yang lain.</li><li>Data berjalan langsung dari HP ini ke Google. Kami tidak punya salinannya.</li></ul><button class="main wide" id="in">Masuk dengan Google</button><p class="soft" style="margin-top:12px"><a href="privasi.html" style="color:inherit">Kebijakan privasi</a></p></section>`}`);
+  redraw = s ? sheetsView : null;
+  on('#in', () => connect(true)); on('#sync-go', () => connect(false)); paintSync();
+  on('#out', () => { if (confirm('Putuskan? Data di HP ini dan Sheet Anda tetap ada, tetapi tidak lagi tersambung.')) { G.logout(); db.sync = null; store(); sheetsView(); } });
+}
 
 /* ---------- Beranda ---------- */
 function home() {
@@ -36,7 +90,7 @@ function home() {
   const month = today().slice(0, 7);
   const list = db.spend.filter((s) => s.date.startsWith(month));
   const sum = list.reduce((a, s) => a + s.amount, 0);
-  const cats = CATS.map((c) => [c, list.filter((s) => s.cat === c).reduce((a, s) => a + s.amount, 0)]).filter((c) => c[1]).sort((a, b) => b[1] - a[1]);
+  const cats = [...new Set([...CATS, ...list.map((s) => s.cat)])].map((c) => [c, list.filter((s) => s.cat === c).reduce((a, s) => a + s.amount, 0)]).filter((c) => c[1]).sort((a, b) => b[1] - a[1]);
   const debts = db.bills.reduce((a, b) => a + b.claims.filter((p) => p.u !== db.me.u && !p.paid).reduce((x, p) => x + L.personShare(b, p.c).total, 0), 0);
   show(`${`<div class="top"><strong>Treksaurus</strong><button class="link" id="set">Pengaturan</button></div>`}
   <section class="card"><p class="soft">Pengeluaran saya, ${new Date().toLocaleDateString('id-ID', { month: 'long', year: 'numeric' })}</p>
@@ -46,10 +100,12 @@ function home() {
   <label class="btn main wide" style="color:var(--on);font-size:1rem">Foto struk<input type="file" accept="image/*" capture="environment" hidden data-photo></label>
   <div class="two"><label class="btn" style="margin:0;color:var(--ink);font-size:1rem">Dari galeri<input type="file" accept="image/*" hidden data-photo></label><button id="paste">Tempel teks</button></div>
   <button class="wide" id="manual">Catat pengeluaran manual</button>
+  ${syncBar()}
   <section class="card"><h2>Patungan</h2>${db.bills.length ? db.bills.map((b) => { const open = b.claims.filter((p) => p.u !== db.me.u && !p.paid).length;
     return `<div class="row"><button class="link" style="padding-left:0;text-align:left" data-bill="${esc(b.id)}">${esc(b.title)}</button><span class="tag ${open ? 'w' : ''}">${open ? `${open} belum bayar` : b.claims.length ? 'Lunas' : 'Belum ada isi'}</span></div>`; }).join('') : '<p class="soft">Belum ada. Foto struk pertama Anda, lalu bagikan satu link ke grup WhatsApp.</p>'}
     ${db.bills.length ? '<button class="wide" id="reply">Tempel balasan dari WhatsApp</button>' : ''}</section>
   <section class="card"><h2>Catatan pengeluaran</h2>${db.spend.length ? [...db.spend].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 50).map((s) => `<div class="row"><div>${esc(s.name)}<div class="soft">${tgl(s.date)}, ${esc(s.cat)}</div></div><div class="num">${rp(s.amount)} <button class="link bad" data-del="${esc(s.id)}" aria-label="Hapus ${esc(s.name)}">Hapus</button></div></div>`).join('') + '<button class="wide" id="csv">Unduh untuk Google Sheets (CSV)</button>' : '<p class="soft">Belum ada catatan.</p>'}</section>`);
+  redraw = home; bindSync();
   on('[data-photo]', (e) => e.files[0] && scan(e.files[0]), 'change');
   on('#set', settings); on('#paste', pasteText); on('#manual', () => spendForm({ name: '', amount: 0, date: today() })); on('#reply', pasteReply);
   on('[data-bill]', (e) => billView(db.bills.find((b) => b.id === e.dataset.bill)));
@@ -204,9 +260,10 @@ function settings() {
   <section class="card"><h2>AI sendiri (opsional)</h2><p class="soft">Kosong = struk dibaca di HP ini dan foto tidak dikirim ke mana pun. Kalau diisi, foto dikirim langsung dari HP Anda ke Google memakai kunci Anda.</p>
   <label>Kunci API Gemini<input name="key" type="password" autocomplete="off" value="${esc(db.ai.key)}"></label><label>Model<input name="model" value="${esc(db.ai.model)}"></label>
   <p class="soft" style="margin-top:10px">Kunci disimpan di browser ini tanpa enkripsi. Pakai kunci dengan batas biaya dan jangan isi di HP bersama.</p></section><button class="main wide">Simpan</button></form>
+  <a class="btn wide" href="privasi.html">Kebijakan privasi</a>
   <button class="link bad wide" id="wipe">Hapus semua data di perangkat ini</button>`);
   on('form', (f, e) => { e.preventDefault(); if (!saveProfile(f)) return; db.ai = { key: f.key.value.trim(), model: f.model.value.trim() || 'gemini-3.5-flash-lite' }; save(); home(); toast('Tersimpan'); }, 'submit');
-  on('#wipe', () => { if (confirm('Hapus semua struk, catatan, dan pengaturan?')) { localStorage.removeItem(KEY); location.replace(base); } });
+  on('#wipe', () => { if (confirm(`Hapus semua struk, catatan, dan pengaturan di HP ini?${db.sync ? ' Sheet di Google Drive Anda tidak ikut terhapus.' : ''}`)) { G.logout(); db.sync = null; clearTimeout(timer); localStorage.removeItem(KEY); location.replace(base); } });
 }
 
 /* ---------- Patungan: sisi penagih ---------- */
@@ -231,6 +288,7 @@ function billView(b) {
   <div class="two"><button id="friend">Pilihkan untuk teman</button><button id="paste">Tempel balasan</button></div></section>
   ${b.claims.length ? `<section class="card"><h2>Rekap untuk grup</h2><button class="wide" id="recap" style="margin:0">Kirim rekap teks ke WhatsApp</button><div class="two"><button id="img">Bagikan gambar</button><button id="dl">Unduh gambar</button></div></section>` : ''}
   <div class="two"><button class="link" id="edit">Ubah struk</button><button class="link bad" id="del">Hapus patungan</button></div>`);
+  redraw = () => (db.bills.includes(b) ? billView(b) : home());
   on('#share', () => wa(`*${b.title}* (${tgl(b.date)})\nTotal ${rp(total)}\n\nPilih pesananmu di sini, bagianmu langsung terhitung:\n${link}`));
   on('#cl', () => copy(link, 'Link disalin')); on('#mine', () => pick(b, { u: db.me.u, name: db.me.name })); on('#friend', () => pick(b, { u: uid(), name: '' })); on('#paste', () => pasteReply(b));
   on('[data-paid]', (e) => { const p = b.claims[e.dataset.paid]; p.paid = !p.paid; save(); billView(b); });
@@ -331,4 +389,5 @@ function route() {
 function lost() { show(`${top('Struk ini tidak ada di browser ini')}<p>Balasan ini untuk pembuat patungan. Kalau itu Anda, buka aplikasi di browser yang dipakai waktu memfoto struk, lalu pilih <b>Tempel balasan dari WhatsApp</b> dan tempel pesannya.</p>`); }
 window.addEventListener('hashchange', route);
 route();
+syncSoon();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

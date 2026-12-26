@@ -1,6 +1,6 @@
 // Jaringan dulu supaya versi baru langsung terpakai; cache dipakai saat luring.
-const CACHE = 'treksaurus-1';
-self.addEventListener('install', (e) => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['./', 'style.css', 'app.js', 'logic.js', 'icon.svg']))); });
+const CACHE = 'treksaurus-2';
+self.addEventListener('install', (e) => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['./', 'style.css', 'app.js', 'logic.js', 'sheets.js', 'config.js', 'privasi.html', 'icon.svg']))); });
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('treksaurus-') && k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);

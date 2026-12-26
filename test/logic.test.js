@@ -84,3 +84,32 @@ test('link bolak-balik, balasan digabung, isi ngawur ditolak', () => {
 });
 
 test('csv aman', () => assert.equal(L.csv([['=1+1', 'a,b', -5]]), `'=1+1,"a,b",-5`));
+
+test('tanggal Sheets bolak-balik', () => {
+  assert.equal(L.toSerial('2026-12-24'), 46380); assert.equal(L.fromSerial(46380), '2026-12-24');
+  assert.equal(L.fromSerial('24/12/2026'), '2026-12-24'); assert.equal(L.fromSerial('31/02/2026'), ''); assert.equal(L.fromSerial('besok'), '');
+});
+
+test('baris Sheets bolak-balik, isi rusak ditolak', () => {
+  const s = { id: 'a', date: '2026-12-24', name: '=HYPERLINK("x")', cat: 'Makan', amount: 5000, bill: 'b1', m: 7 };
+  assert.deepEqual(L.spendFromRow(L.spendRow(s)), s);
+  assert.deepEqual(L.spendFromRow(['', '', 'Parkir', '', '5.000'], () => 'baru', '2026-12-26'), { id: 'baru', date: '2026-12-26', name: 'Parkir', cat: 'Lainnya', amount: 5000, m: 0 });
+  assert.equal(L.spendFromRow(['x', 46380, 'Tes', '', 'lima ribu']), null);
+  const b = { ...bill(), m: 3, claims: [{ u: 'u', name: 'Budi', c: [[0, 1, 2]], paid: true }] }, row = L.billRow(b, 'aku');
+  assert.deepEqual(L.billFromRow(row), b);
+  assert.equal(L.billFromRow([...row.slice(0, 5), row[5].replace('[0,1,2]', '[9,1,2]'), 3]), null);
+  assert.equal(L.billFromRow([...row.slice(0, 5), 'xx']), null);
+});
+
+test('gabungan tiga arah', () => {
+  const k = (x) => x.t, x = (id, t, m = 0) => ({ id, t, m }), ids = (r) => r.out.map((o) => o.id + o.t).sort().join(' ');
+  let r = L.merge3([x('a', 1), x('b', 1)], [x('c', 1)], {}, k); assert.equal(ids(r), 'a1 b1 c1'); assert.ok(r.push && r.pulled);
+  r = L.merge3([x('a', 1)], [x('a', 1), x('b', 1)], { a: 1, b: 1 }, k); assert.equal(ids(r), 'a1'); assert.ok(r.push); // dihapus di HP
+  r = L.merge3([x('a', 1), x('b', 1)], [x('a', 1)], { a: 1, b: 1 }, k); assert.equal(ids(r), 'a1'); assert.ok(!r.push && r.pulled); // dihapus di Sheets
+  r = L.merge3([x('a', 2), x('b', 1)], [x('b', 1)], { a: 1, b: 1 }, k); assert.equal(ids(r), 'a2 b1'); // dihapus di sana, diubah di sini
+  r = L.merge3([x('a', 1, 9)], [x('a', 2, 0)], { a: 1 }, k); assert.equal(ids(r), 'a2'); // diubah langsung di Sheets
+  r = L.merge3([x('a', 2, 9)], [x('a', 3, 5)], { a: 1 }, k); assert.equal(ids(r), 'a2');
+  r = L.merge3([x('a', 2, 4)], [x('a', 3, 5)], { a: 1 }, k); assert.equal(ids(r), 'a3');
+  r = L.merge3([x('a', 1)], [x('a', 1)], { a: 1 }, k); assert.ok(!r.push && !r.pulled);
+  const many = ['a', 'b', 'c', 'd'].map((i) => x(i, 1)); r = L.merge3(many, [], { a: 1, b: 1, c: 1, d: 1 }, k); assert.equal(r.out.length, 4); assert.ok(r.push);
+});
